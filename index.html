@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="hu">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Engedélyezett címek: Gemini API (kérdés), jsDelivr (program), Hugging Face (modell) -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob: https://cdn.jsdelivr.net; worker-src blob:; style-src 'unsafe-inline'; connect-src blob: https://generativelanguage.googleapis.com https://cdn.jsdelivr.net https://huggingface.co https://*.huggingface.co https://*.hf.co; base-uri 'none'; form-action 'none'">
+<title>Vetinari</title>
+<style>
+:root{color-scheme:light dark}
+body{font:16px system-ui,sans-serif;max-width:40rem;margin:auto;padding:1rem}
+input,textarea,select,button{font:inherit;box-sizing:border-box;padding:.5rem}
+input[type=password],input[type=text],textarea,select{width:100%}
+label{display:block;margin:.8rem 0 .2rem}
+button{margin:.3rem .3rem .3rem 0}
+#status{font-weight:bold;padding:.7rem;border:2px solid;border-radius:.5rem}
+#log p{white-space:pre-wrap}
+</style>
+</head>
+<body>
+<h1>Vetinari</h1>
+<div id="status" role="status">Leállítva</div>
+<p>
+<button id="start">Figyelés indítása</button>
+<button id="stop">Leállítás</button>
+</p>
+<label for="stt">Helyi beszédfelismerő (Whisper)</label>
+<select id="stt">
+<option value="onnx-community/whisper-base">base: kisebb, gyorsabb, pontatlanabb</option>
+<option value="onnx-community/whisper-small">small: pontosabb magyarul, nagy letöltés</option>
+</select>
+<label><input type="checkbox" id="debug"> Mutasd, mit hall (hibakereséshez)</label>
+<label for="extra">További elfogadott ébresztőszavak, vesszővel elválasztva</label>
+<input type="text" id="extra" placeholder="pl. vetinar, betinári">
+
+<label for="key">Gemini API-kulcs (csak ebben a böngészőben tárolódik)</label>
+<input type="password" id="key" autocomplete="off">
+<label for="model">Modell</label>
+<button id="load">Modellek lekérése</button>
+<select id="model"><option>gemini-flash-latest</option></select>
+<label for="prompt">Alapprompt</label>
+<textarea id="prompt" rows="7">Lord Vetinari, a Korongvilág Patríciusa stílusában válaszolj, magyarul. Legyél higgadt, udvarias és szárazon ironikus. Először adj pontos, hasznos választ, legfeljebb négy mondatban. Néha tegyél hozzá egy finoman fenyegető megjegyzést vagy egy visszakérdést. Ne használj listát, emojit vagy formázást, mert a válaszodat felolvassák.</textarea>
+
+<label for="typed">Próba gépeléssel</label>
+<input type="text" id="typed" placeholder="Írj kérdést, majd Enter">
+<div id="log" aria-live="polite"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const API = 'https://generativelanguage.googleapis.com/v1beta/';
+let listening = false, starting = false, busy = false, armed = false, timer = null, lock = null;
+let worker = null, loaded = '', mic = null, ctx = null, node = null, pending = 0;
+
+const store = {
+  get(k){ try { return localStorage.getItem('vet_' + k); } catch { return null; } },
+  set(k,v){ try { localStorage.setItem('vet_' + k, v); } catch {} }
+};
+for (const id of ['key','prompt','model','stt','extra']) {
+  const v = store.get(id);
+  if (v) { if (id === 'model') $(id).replaceChildren(new Option(v)); $(id).value = v; }
+  $(id).addEventListener('change', () => store.set(id, $(id).value));
+}
+const status = t => $('status').textContent = t;
+function log(who, text){
+  const p = document.createElement('p'), b = document.createElement('b');
+  b.textContent = who + ': '; p.append(b, text); $('log').prepend(p);
+}
+
+/* --- ébresztőszó (elírást is elfogad) --- */
+const norm = s => s.toLowerCase().normalize('NFD').replace(/[^a-z0-9]/g, '');
+function dist(a, b){
+  let row = [...Array(b.length + 1).keys()];
+  for (let i = 1; i <= a.length; i++) {
+    let prev = row[0]; row[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const t = row[j];
+      row[j] = Math.min(row[j] + 1, row[j-1] + 1, prev + (a[i-1] === b[j-1] ? 0 : 1));
+      prev = t;
+    }
+  }
+  return row[b.length];
+}
+const extraWords = () => (typeof document === 'undefined' ? '' : document.getElementById('extra').value).split(',').map(norm).filter(Boolean);
+const isWake = (x, max) => dist(x, 'vetinari') <= max || extraWords().includes(x);
+// visszaadja az ébresztőszó utáni szöveget, vagy null-t
+function afterWake(text){
+  const w = text.trim().split(/\s+/);
+  for (const [len, max] of [[1,1],[2,1],[3,1]])
+    for (let i = 0; i + len <= w.length; i++)
+      if (isWake(norm(w.slice(i, i+len).join('')), max))
+        return w.slice(i+len).join(' ').replace(/^[,.!?:;\s-]+/, '');
+  return null;
+}
+
+/* --- helyi beszédfelismerés (Whisper, külön szálon) --- */
+const WORKER = `
+let asr;
+self.onmessage = async ({data}) => {
+  try {
+    if (data.load) {
+      const { pipeline } = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2');
+      const progress_callback = p => { if (p.status === 'progress') postMessage({progress: p.file + ' ' + Math.round(p.progress) + '%'}); };
+      const gpu = !!(navigator.gpu && await navigator.gpu.requestAdapter().catch(() => null));
+      const make = device => pipeline('automatic-speech-recognition', data.load, { device, progress_callback,
+        dtype: device === 'webgpu' ? { encoder_model: 'fp32', decoder_model_merged: 'q4' } : 'q8' });
+      try { asr = await make(gpu ? 'webgpu' : 'wasm'); }
+      catch (e) { if (!gpu) throw e; asr = await make('wasm'); }
+      postMessage({ready: true});
+    } else {
+      const out = await asr(data.audio, { language: 'hungarian', task: 'transcribe' });
+      postMessage({text: out.text});
+    }
+  } catch (e) { postMessage({error: String(e.message || e), loading: !!data.load}); }
+};`;
+
+function loadModel(){
+  const name = $('stt').value;
+  if (worker && loaded === name) return Promise.resolve();
+  worker?.terminate(); loaded = ''; pending = 0;
+  const url = URL.createObjectURL(new Blob([WORKER], {type: 'text/javascript'}));
+  worker = new Worker(url);
+  return new Promise((ok, fail) => {
+    const bad = msg => { worker?.terminate(); worker = null; fail(new Error(msg)); };
+    worker.onerror = e => bad(e.message || 'a felismerő nem indult el');
+    worker.onmessage = ({data}) => {
+      if (data.progress) status('Modell letöltése: ' + data.progress);
+      else if (data.ready) { loaded = name; ok(); }
+      else if (data.error && data.loading) bad(data.error);
+      else if (data.error) { pending = Math.max(0, pending - 1); log('Felismerési hiba', data.error); }
+      else if ('text' in data) { pending = Math.max(0, pending - 1); heard(data.text); }
+    };
+    worker.postMessage({load: name});
+  });
+}
+const idle = () => status('Figyelek: mondd, hogy „Vetinari”');
+function arm(ms){ clearTimeout(timer); armed = true; timer = setTimeout(() => { armed = false; idle(); }, ms); }
+function heard(raw){
+  if (!listening || busy) return;
+  const text = raw.replace(/\[[^\]]*\]|\([^)]*\)/g, '').trim();   // [zene], (taps) stb.
+  if (!/[\p{L}\p{N}]/u.test(text)) { if (armed) arm(8000); return; }
+  if ($('debug').checked) log('Hallottam', text);
+  if (armed) { armed = false; clearTimeout(timer); ask(text); return; }
+  const rest = afterWake(text);
+  if (rest === null) return;                                       // nincs ébresztőszó: eldobjuk
+  if (rest) ask(rest); else { arm(8000); status('Hallgatlak…'); }
+}
+
+/* --- mikrofon: a csend alapján mondatokra vág --- */
+function segmenter(rate){
+  let pre = [], seg = null, quiet = 0, voiced = 0, noise = 0.005;
+  return chunk => {
+    if (busy) { pre = []; seg = null; return; }                    // ne hallja saját magát
+    const sec = chunk.length / rate;
+    const rms = Math.sqrt(chunk.reduce((a, x) => a + x * x, 0) / chunk.length);
+    const loud = rms > Math.max(0.012, noise * 3);
+    if (!seg) {
+      pre.push(chunk); if (pre.length * sec > 0.4) pre.shift();
+      if (!loud) { noise = noise * 0.95 + rms * 0.05; return; }
+      seg = pre.slice(); pre = []; quiet = 0; voiced = sec;
+      if (armed) arm(30000);                                       // amíg beszélsz, vár
+      return;
+    }
+    seg.push(chunk);
+    if (loud) { quiet = 0; voiced += sec; } else quiet += sec;
+    if (quiet < 1.0 && seg.length * sec < 25) return;
+    const parts = seg; seg = null;
+    if (voiced < 0.25) return;                                     // koppanás, zaj
+    send(parts, rate);
+  };
+}
+function send(parts, rate){
+  if (pending >= 3 || !worker) return;                             // lassú gépen ne torlódjon
+  const all = new Float32Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0; for (const p of parts) { all.set(p, o); o += p.length; }
+  const step = rate / 16000, out = new Float32Array(Math.floor(all.length / step));
+  for (let i = 0; i < out.length; i++) {                           // átalakítás 16 kHz-re
+    const a = Math.floor(i * step), b = Math.max(a + 1, Math.floor((i + 1) * step));
+    let sum = 0; for (let j = a; j < b; j++) sum += all[j];
+    out[i] = sum / (b - a);
+  }
+  pending++; worker.postMessage({audio: out}, [out.buffer]);
+}
+async function openMic(){
+  mic = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true}});
+  ctx = new AudioContext(); await ctx.resume();
+  const feed = segmenter(ctx.sampleRate);
+  node = ctx.createScriptProcessor(4096, 1, 1);
+  node.onaudioprocess = e => feed(e.inputBuffer.getChannelData(0).slice());
+  ctx.createMediaStreamSource(mic).connect(node); node.connect(ctx.destination);
+}
+function closeMic(){
+  if (node) node.onaudioprocess = null;
+  mic?.getTracks().forEach(t => t.stop()); ctx?.close();
+  mic = ctx = node = null;
+}
+
+/* --- AI --- */
+async function call(path, body){
+  const res = await fetch(API + path, {
+    method: body ? 'POST' : 'GET',
+    headers: { 'x-goog-api-key': $('key').value.trim(), 'Content-Type': 'application/json' },
+    body: body && JSON.stringify(body),
+    signal: AbortSignal.timeout(60000)
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error?.message || 'HTTP ' + res.status);
+  return data;
+}
+async function ask(q){
+  if (busy) return;
+  if (!$('key').value.trim()) { status('Add meg az API-kulcsot.'); return; }
+  busy = true; armed = false; clearTimeout(timer);
+  log('Te', q); status('Gondolkodom…');
+  try {
+    const data = await call('models/' + encodeURIComponent($('model').value) + ':generateContent', {
+      systemInstruction: { parts: [{ text: $('prompt').value }] },
+      contents: [{ role: 'user', parts: [{ text: q }] }]
+    });
+    const a = (data.candidates?.[0]?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('').trim();
+    if (!a) throw new Error('Üres válasz érkezett.');
+    log('Vetinari', a); status('Válaszolok…');
+    await speak(a);
+    listening ? idle() : status('Leállítva');
+  } catch (e) { log('Hiba', e.message); status('Hiba történt, lásd lent.'); }
+  setTimeout(() => busy = false, 500);   // a felolvasás visszhangja lecseng
+}
+
+/* --- felolvasás --- */
+function speak(text){
+  if (!window.speechSynthesis) return Promise.resolve();
+  speechSynthesis.cancel();
+  const voice = speechSynthesis.getVoices().find(v => v.lang.toLowerCase().startsWith('hu'));
+  if (!voice) log('Figyelem', 'Nem találok magyar hangot. Telepíts egyet a rendszerbeállításokban.');
+  const parts = text.replace(/[*_#`]/g, '').match(/[^.!?]+[.!?]*/g) || [text];  // mondatonként, hogy ne akadjon el
+  return Promise.all(parts.map(s => new Promise(done => {
+    const u = new SpeechSynthesisUtterance(s);
+    u.lang = 'hu-HU'; if (voice) u.voice = voice;
+    u.onend = u.onerror = done;
+    speechSynthesis.speak(u);
+  })));
+}
+
+/* --- gombok --- */
+async function keepAwake(){ try { lock = await navigator.wakeLock.request('screen'); } catch {} }
+function stop(){
+  listening = armed = false; clearTimeout(timer); closeMic();
+  window.speechSynthesis?.cancel();
+  lock?.release().catch(() => {}); lock = null;
+  status('Leállítva');
+}
+$('start').onclick = async () => {
+  if (listening || starting) return;
+  window.speechSynthesis?.speak(new SpeechSynthesisUtterance(''));  // telefonon ez engedélyezi a hangot
+  starting = true;
+  try {
+    status('Modell betöltése (először letöltés, ez eltarthat)…');
+    await loadModel();
+    await openMic();
+    listening = true; keepAwake(); idle();
+  } catch (e) { stop(); status('Nem indult el: ' + e.message); }
+  starting = false;
+};
+$('stop').onclick = stop;
+$('stt').addEventListener('change', stop);
+$('load').onclick = async () => {
+  try {
+    const d = await call('models?pageSize=200');
+    const names = d.models.filter(m => m.supportedGenerationMethods?.includes('generateContent'))
+      .map(m => m.name.replace('models/', ''))
+      .filter(n => n.includes('flash') && !/tts|image|audio|live/.test(n));
+    const old = $('model').value;
+    $('model').replaceChildren(...names.map(n => new Option(n)));
+    $('model').value = names.includes(old) ? old : names[0];
+    store.set('model', $('model').value);
+    status(names.length + ' modell betöltve.');
+  } catch (e) { status('Hiba: ' + e.message); }
+};
+$('typed').onkeydown = e => {
+  if (e.key === 'Enter' && e.target.value.trim()) { ask(e.target.value.trim()); e.target.value = ''; }
+};
+document.addEventListener('visibilitychange', () => { if (listening && !document.hidden) keepAwake(); });
+</script>
+</body>
+</html>
