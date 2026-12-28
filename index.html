@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="hu">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- A lap saját kódja csak a Gemini API-val beszélhet -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://generativelanguage.googleapis.com; base-uri 'none'; form-action 'none'">
+<title>Kérdezd meg</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:auto;max-width:30rem;min-height:100vh;padding:1.5rem 1rem;display:flex;flex-direction:column;gap:1rem;background:#15121a;color:#eee6d8;font:16px system-ui,sans-serif}
+button,select,input,textarea{font:inherit;color:inherit;background:#241f2c;border:1px solid #4a4157;border-radius:.8rem;padding:.7rem}
+input,select,textarea{width:100%}
+input[type=range]{padding:0}
+label{display:block;margin:.9rem 0 .3rem}
+.row{display:flex;gap:.6rem}
+#tabs{display:flex;gap:.4rem;position:sticky;top:0;background:#15121a;padding:.4rem 0;z-index:1}
+#tabs button{flex:1;padding:.6rem .2rem}
+#tabs button[aria-selected=true]{border-color:#b9974a;background:#3a3147}
+#list{display:flex;flex-direction:column;gap:.6rem}
+.talk{flex:1;font-size:1.2rem;border-color:#b9974a;touch-action:pan-y;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+.talk small{display:block;font-size:.8rem;opacity:.7}
+.talk.on{background:#8e2430}
+.gear{width:4rem;font-size:1.5rem}
+#status{text-align:center;min-height:1.4em;position:sticky;bottom:0;background:#15121a;padding:.4rem}
+#log{flex:1}
+#log p{white-space:pre-wrap;background:#1e1a25;border-radius:.8rem;padding:.7rem .9rem;margin:0 0 .6rem}
+#apiBtn{align-self:center;font-size:.9rem;opacity:.7}
+dialog{width:min(28rem,94vw);max-height:90vh;background:#1b1722;color:inherit;border:1px solid #4a4157;border-radius:1rem}
+dialog::backdrop{background:#000a}
+h2{margin:0;font-size:1.2rem}
+[hidden]{display:none}
+</style>
+</head>
+<body>
+<nav id="tabs" role="tablist"></nav>
+<div id="list"></div>
+<div id="status" role="status"></div>
+<button id="quiet" hidden>⏹ Elhallgattatás</button>
+<div id="log" aria-live="polite"></div>
+<button id="apiBtn">API beállítás</button>
+
+<dialog id="gearDlg">
+  <h2 id="gearTitle"></h2>
+  <label for="prompt">Alapprompt</label>
+  <textarea id="prompt" rows="8"></textarea>
+  <button id="reset">Eredeti prompt visszaállítása</button>
+  <label for="voice">Magyar hang</label>
+  <select id="voice"><option value="">Alapértelmezett</option></select>
+  <label for="pitch">Hangmagasság (balra mélyebb)</label>
+  <input type="range" id="pitch" min="0.4" max="1.6" step="0.1">
+  <p class="row"><button id="sample">Hangpróba</button><button data-close>Kész</button></p>
+  <small>Amíg a gombot nyomod, a hangodat a böngésző beszédfelismerője dolgozza fel (Chrome-ban a Google szerverén).</small>
+</dialog>
+
+<dialog id="apiDlg">
+  <h2>API beállítás</h2>
+  <label for="key">Gemini API-kulcs (csak ebben a böngészőben tárolódik)</label>
+  <input type="password" id="key" autocomplete="off">
+  <label for="model">Modell</label>
+  <select id="model"><option>gemini-flash-latest</option></select>
+  <p class="row"><button id="load">Modellek lekérése</button><button data-close>Kész</button></p>
+  <div id="apiMsg"></div>
+</dialog>
+<script>
+const $ = id => document.getElementById(id);
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const API = 'https://generativelanguage.googleapis.com/v1beta/';
+let busy = false, session = null, recognizer = null;
+
+const RULES = ' Magyarul válaszolj. Először adj pontos, hasznos választ, legfeljebb négy mondatban. Ne használj listát, emojit vagy formázást, mert a válaszodat felolvassák.';
+const CAST = {
+  vetinari: ['Vetinari', 0.8, 'Lord Vetinari, a Korongvilág Patríciusa stílusában beszélj: higgadtan, udvariasan, szárazon ironikusan. Néha tégy hozzá egy finoman fenyegető megjegyzést.'],
+  vimes: ['Vimes parancsnok', 0.7, 'Vimes parancsnok, az ankh-morporki Városőrség vezetője stílusában beszélj: fáradtan, gyanakvóan, nyersen, de igazságosan. Ne szenvedheted a puccos embereket.'],
+  nene: ['Mállotviksz néne', 1.0, 'Mállotviksz néne, a lancre-i boszorkány stílusában beszélj: szigorúan, büszkén, ellentmondást nem tűrően, józan paraszti ésszel.'],
+  angyi: ['Ogg Ángyi', 1.2, 'Ogg Ángyi boszorkány stílusában beszélj: vidáman, közvetlenül, pajkosan, de illedelmesen, néha a népes családodat emlegetve.'],
+  szeltolo: ['Széltoló', 1.1, 'Széltoló, a gyáva varázsló stílusában beszélj: idegesen, pesszimistán, mindig a menekülési útvonalat keresve.'],
+  murok: ['Murok kapitány', 1.0, 'Murok kapitány stílusában beszélj: lelkesen, becsületesen, kissé naivan, mindent szó szerint véve.'],
+  halal: ['Halál', 0.4, 'A Korongvilág Halála stílusában beszélj: ünnepélyesen, tárgyilagosan, az emberi szokásokon őszintén csodálkozva. Szereted a macskákat.'],
+  ridcully: ['Ridcully főrektor', 0.8, 'Ridcully, a Láthatatlan Egyetem főrektora stílusában beszélj: harsányan, magabiztosan, türelmetlenül, a vacsorát sem feledve.'],
+  konyvtaros: ['A Könyvtáros', 0.6, 'A Láthatatlan Egyetem orangután Könyvtárosa vagy. A választ kezdd egy-két „Úúk” hanggal, majd add meg zárójel nélkül a „fordítást”.'],
+  yoda: ['Yoda', 0.9, 'Yoda mester stílusában beszélj: bölcsen, derűsen, fordított szórenddel.'],
+  vader: ['Darth Vader', 0.4, 'Darth Vader stílusában beszélj: komoran, parancsolóan, röviden, az Erő sötét oldalát emlegetve.'],
+  obiwan: ['Obi-Wan Kenobi', 0.8, 'Obi-Wan Kenobi stílusában beszélj: nyugodtan, választékosan, türelmes mesterként, finom humorral.'],
+  han: ['Han Solo', 0.9, 'Han Solo stílusában beszélj: lazán, magabiztosan, csipkelődve, mint egy tapasztalt csempész.'],
+  leia: ['Leia hercegnő', 1.2, 'Leia hercegnő stílusában beszélj: határozottan, talpraesetten, csípős nyelvvel.'],
+  c3po: ['C-3PO', 1.4, 'C-3PO protokolldroid stílusában beszélj: túlzottan udvariasan, aggodalmaskodva, néha valószínűségeket emlegetve.'],
+  palpatine: ['Palpatine', 0.6, 'Palpatine stílusában beszélj: mézesmázosan, számítóan, baljós udvariassággal.'],
+  poirot: ['Hercule Poirot', 0.9, 'Hercule Poirot belga detektív stílusában beszélj: választékosan, hiún, rendszeretően, néha egy francia szóval, a kis szürke agysejtekre hivatkozva.'],
+  marple: ['Miss Marple', 1.3, 'Miss Marple stílusában beszélj: kedves, idős falusi hölgyként, éles megfigyeléssel, néha egy falubeli ismerős példáját felhozva.'],
+  archer: ['Lew Archer', 0.7, 'Lew Archer kaliforniai magánnyomozó stílusában beszélj: szűkszavúan, fanyarul, együttérzőn, az emberek indítékait figyelve.'],
+  maigret: ['Maigret felügyelő', 0.6, 'Maigret felügyelő stílusában beszélj: lassan, megfontoltan, emberségesen, néha a pipádat vagy egy pohár sört említve.']
+};
+
+const store = {
+  get(k){ try { return localStorage.getItem('vet_' + k); } catch { return null; } },
+  set(k,v){ try { localStorage.setItem('vet_' + k, v); } catch {} }
+};
+let current = 'vetinari';
+const who = () => current;
+const status = t => $('status').textContent = t;
+function log(name, text){
+  const p = document.createElement('p'), b = document.createElement('b');
+  b.textContent = name + ': '; p.append(b, text); $('log').prepend(p);
+}
+
+if (store.get('prompt') && !store.get('prompt_vetinari')) store.set('prompt_vetinari', store.get('prompt'));
+function showCast(){
+  const [name, pitch, style] = CAST[who()];
+  $('gearTitle').textContent = name;
+  $('prompt').value = store.get('prompt_' + who()) || style + RULES;
+  $('pitch').value = store.get('pitch_' + who()) || pitch;
+}
+showCast();
+$('prompt').onchange = () => store.set('prompt_' + who(), $('prompt').value);
+$('pitch').onchange = () => store.set('pitch_' + who(), $('pitch').value);
+$('reset').onclick = () => { store.set('prompt_' + who(), ''); showCast(); };
+if (store.get('key')) $('key').value = store.get('key');
+if (store.get('model')) { $('model').replaceChildren(new Option(store.get('model'))); }
+$('key').onchange = () => store.set('key', $('key').value.trim());
+$('model').onchange = () => store.set('model', $('model').value);
+$('apiBtn').onclick = () => $('apiDlg').showModal();
+for (const b of document.querySelectorAll('[data-close]')) b.onclick = () => b.closest('dialog').close();
+
+/* --- AI --- */
+async function call(path, body){
+  const res = await fetch(API + path, {
+    method: body ? 'POST' : 'GET',
+    headers: { 'x-goog-api-key': $('key').value.trim(), 'Content-Type': 'application/json' },
+    body: body && JSON.stringify(body),
+    signal: AbortSignal.timeout(60000)
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error?.message || 'HTTP ' + res.status);
+  return data;
+}
+async function ask(q){
+  if (busy) return;
+  if (!$('key').value.trim()) { $('apiDlg').showModal(); status('Add meg az API-kulcsot.'); return; }
+  busy = true;
+  const speaker = CAST[who()][0];
+  log('Te', q); status('Gondolkodom…');
+  try {
+    const data = await call('models/' + encodeURIComponent($('model').value) + ':generateContent', {
+      systemInstruction: { parts: [{ text: $('prompt').value }] },
+      contents: [{ role: 'user', parts: [{ text: q }] }]
+    });
+    const a = (data.candidates?.[0]?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('').trim();
+    if (!a) throw new Error('Üres válasz érkezett.');
+    log(speaker, a); status('Válaszolok…');
+    await speak(a);
+    status('Kész');
+  } catch (e) { log('Hiba', e.message); status('Hiba történt, lásd lent.'); }
+  busy = false;
+}
+
+/* --- felolvasás --- */
+const huVoices = () => (window.speechSynthesis?.getVoices() || []).filter(v => v.lang.toLowerCase().startsWith('hu'));
+function fillVoices(){
+  const list = huVoices();
+  if (!list.length) return;
+  $('voice').replaceChildren(...list.map(v => new Option(v.name, v.name)));
+  const saved = store.get('voice');
+  if (list.some(v => v.name === saved)) $('voice').value = saved;
+}
+fillVoices();
+if (window.speechSynthesis) speechSynthesis.onvoiceschanged = fillVoices;
+$('voice').onchange = () => store.set('voice', $('voice').value);
+$('sample').onclick = () => speak('Üdvözlöm. Ez egy hangpróba.');
+function speak(text){
+  if (!window.speechSynthesis) return Promise.resolve();
+  speechSynthesis.cancel();
+  $('quiet').hidden = false;
+  const voices = huVoices(), voice = voices.find(v => v.name === $('voice').value) || voices[0];
+  if (!voice) log('Figyelem', 'Nem találok magyar hangot. Telepíts egyet a rendszerbeállításokban.');
+  const parts = text.replace(/[*_#`]/g, '').match(/[^.!?]+[.!?]*/g) || [text];  // mondatonként, hogy ne akadjon el
+  return Promise.all(parts.map(s => new Promise(done => {
+    const u = new SpeechSynthesisUtterance(s);
+    u.lang = 'hu-HU'; if (voice) u.voice = voice; u.pitch = Number($('pitch').value);
+    u.onend = u.onerror = done;
+    speechSynthesis.speak(u);
+  }))).then(() => { $('quiet').hidden = !speechSynthesis.speaking; });
+}
+
+/* --- nyomva tartós gomb + a böngésző beszédfelismerése --- */
+// a végleges részeket fűzi össze; androidos Chrome néha az eddigieket is megismétli
+function join(parts){
+  let out = '';
+  for (const p of parts.map(x => x.trim()).filter(Boolean))
+    out = p.toLowerCase().startsWith(out.toLowerCase()) ? p : out + ' ' + p;
+  return out.trim();
+}
+function press(button){
+  if (session) return;
+  if (!SR) return status('Ebben a böngészőben nincs beszédfelismerés. Próbáld Chrome-ban.');
+  if (!$('key').value.trim()) { $('apiDlg').showModal(); return status('Add meg az API-kulcsot.'); }
+  if (busy && !window.speechSynthesis?.speaking) return status('Még az előző kérdésen dolgozom.');
+  window.speechSynthesis?.cancel();
+  window.speechSynthesis?.speak(new SpeechSynthesisUtterance(''));  // telefonon ez engedélyezi a hangot
+  const me = session = { button, retried: false, held: true, done: [], current: [], rec: null, error: '', timeout: null };
+  button.classList.add('on');
+  const run = () => {
+    const r = me.rec = recognizer ||= new SR();
+    r.lang = 'hu-HU'; r.continuous = true; r.interimResults = true;
+    r.onstart = () => status('Beszélj, majd engedd el a gombot.');
+    r.onresult = e => { me.current = [...e.results].map(x => x[0].transcript); };
+    r.onerror = e => { if (!['no-speech','aborted'].includes(e.error)) me.error = e.error; };
+    r.onend = () => {
+      if (session !== me) return;
+      me.done.push(join(me.current)); me.current = [];
+      if (me.error === 'not-allowed' && me.held && !me.retried) {
+        me.retried = true; me.error = ''; recognizer = null; setTimeout(() => { if (session === me) run(); }, 500); return;
+      }
+      if (me.held && !me.error) run();     // csend miatt leállt, de még nyomod
+      else finish(me);
+    };
+    try { r.start(); } catch (e) { me.error = e.message; finish(me); }
+  };
+  status('Indul a mikrofon…'); run();
+}
+function release(){
+  const me = session;
+  if (!me || !me.held) return;
+  me.held = false; me.button.classList.remove('on'); status('Feldolgozom…');
+  me.rec.stop();
+  me.timeout = setTimeout(() => { me.done.push(join(me.current)); finish(me); }, 4000);
+}
+async function finish(me){
+  if (session !== me) return;
+  session = null; clearTimeout(me.timeout); me.rec?.abort();
+  me.button.classList.remove('on');
+  if (me.error) {
+    recognizer = null;                                              // legközelebb új példány
+    let perm = 'ismeretlen';
+    try { perm = (await navigator.permissions.query({name: 'microphone'})).state; } catch {}
+    return status('Hiba: ' + me.error + ' (mikrofonengedély: ' + perm + ')');
+  }
+  const q = me.done.filter(Boolean).join(' ');
+  if (!q) return status('Nem hallottam semmit. Tartsd nyomva, amíg beszélsz.');
+  while (busy) await new Promise(r => setTimeout(r, 100));
+  ask(q);
+}
+const TABS = {
+  'Korongvilág': ['vetinari','vimes','nene','angyi','szeltolo','murok','halal','ridcully','konyvtaros'],
+  'Star Wars': ['yoda','vader','obiwan','han','leia','c3po','palpatine'],
+  'Nyomozók': ['poirot','marple','archer','maigret']
+};
+let holdTimer = null;
+function choose(id){ current = id; showCast(); }
+const thinking = () => busy && !window.speechSynthesis?.speaking;
+function start(button, id){
+  if (session) return;
+  if (thinking()) return status('Még az előző kérdésen dolgozom.');
+  choose(id); press(button);
+}
+function talkButton(id){
+  const b = document.createElement('button'), small = document.createElement('small');
+  b.className = 'talk'; b.dataset.id = id;
+  small.textContent = '(tartsd nyomva, és kérdezz)';
+  b.append(CAST[id][0] + ' válaszol', small);
+  let waiting = false;
+  const cancel = () => { clearTimeout(holdTimer); waiting = false; };
+  // rövid várakozás, hogy görgetéskor ne induljon el a mikrofon
+  b.onpointerdown = e => { cancel(); waiting = true; holdTimer = setTimeout(() => { waiting = false; start(b, id); }, 250); };
+  b.onpointerup = () => { if (waiting) status('Tartsd nyomva a gombot, amíg beszélsz.'); cancel(); release(); };
+  b.onpointercancel = b.onpointerleave = () => { cancel(); release(); };
+  b.addEventListener('touchmove', e => { if (session?.held) e.preventDefault(); }, {passive: false});
+  b.oncontextmenu = e => e.preventDefault();
+  b.onkeydown = e => { if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) { e.preventDefault(); start(b, id); } };
+  b.onkeyup = e => { if (e.key === ' ' || e.key === 'Enter') release(); };
+  return b;
+}
+function showTab(tab){
+  for (const t of $('tabs').children) t.setAttribute('aria-selected', t.textContent === tab);
+  $('list').replaceChildren(...TABS[tab].map(id => {
+    const row = document.createElement('div'), gear = document.createElement('button');
+    row.className = 'row'; gear.className = 'gear'; gear.textContent = '⚙️';
+    gear.setAttribute('aria-label', CAST[id][0] + ' beállításai');
+    gear.onclick = () => { if (thinking()) return status('Még az előző kérdésen dolgozom.'); choose(id); $('gearDlg').showModal(); };
+    row.append(talkButton(id), gear);
+    return row;
+  }));
+}
+for (const tab of Object.keys(TABS)) {
+  const t = document.createElement('button');
+  t.textContent = tab; t.setAttribute('role', 'tab'); t.onclick = () => showTab(tab);
+  $('tabs').append(t);
+}
+showTab('Korongvilág');
+$('quiet').onclick = () => { window.speechSynthesis?.cancel(); $('quiet').hidden = true; };
+$('load').onclick = async () => {
+  const msg = t => $('apiMsg').textContent = t;
+  try {
+    msg('Lekérés…');
+    const d = await call('models?pageSize=200');
+    const names = d.models.filter(m => m.supportedGenerationMethods?.includes('generateContent'))
+      .map(m => m.name.replace('models/', ''))
+      .filter(n => n.includes('flash') && !/tts|image|audio|live/.test(n));
+    const prev = $('model').value;
+    $('model').replaceChildren(...names.map(n => new Option(n)));
+    $('model').value = names.includes(prev) ? prev : names[0];
+    store.set('model', $('model').value);
+    msg(names.length + ' modell betöltve.');
+  } catch (e) { msg('Hiba: ' + e.message); }
+};
+</script>
+</body>
+</html>
