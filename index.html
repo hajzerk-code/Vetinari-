@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<html lang="hu">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- A lap saját kódja csak a Gemini API-val beszélhet -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://generativelanguage.googleapis.com; base-uri 'none'; form-action 'none'">
+<title>Kérdezd meg</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:auto;max-width:30rem;min-height:100vh;padding:1.5rem 1rem;display:flex;flex-direction:column;gap:1rem;background:#15121a;color:#eee6d8;font:16px system-ui,sans-serif}
+button,select,input,textarea{font:inherit;color:inherit;background:#241f2c;border:1px solid #4a4157;border-radius:.8rem;padding:.7rem}
+input,select,textarea{width:100%}
+input[type=range]{padding:0}
+label{display:block;margin:.9rem 0 .3rem}
+.row{display:flex;gap:.6rem}
+#tabs{display:flex;gap:.4rem;position:sticky;top:0;background:#15121a;padding:.4rem 0;z-index:1}
+#tabs button{flex:1;padding:.6rem .1rem;font-size:.85rem}
+#tabs button[aria-selected=true]{border-color:#b9974a;background:#3a3147}
+#list{display:flex;flex-direction:column;gap:.6rem}
+.talk{flex:1;font-size:1.2rem;border-color:#b9974a;touch-action:pan-y;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+.talk small{display:block;font-size:.8rem;opacity:.7}
+.talk.on{background:#8e2430}
+.gear{width:4rem;font-size:1.5rem}
+#status{text-align:center;min-height:1.4em;position:sticky;bottom:0;background:#15121a;padding:.4rem}
+body{background:transparent}
+html{background:#15121a}
+body::before{content:'';position:fixed;inset:0;z-index:-1;background:linear-gradient(#0006,#0009),var(--bg) center/cover no-repeat}
+#log,#notice{flex:0 0 auto}
+#list{margin-bottom:.5rem}
+#mode button{flex:1}
+#mode button[aria-checked=true]{border-color:#b9974a;background:#3a3147}
+.center{justify-content:center;font-size:.85rem}
+.pick{margin:0;border:1px solid #4a4157;border-radius:.8rem;padding:.7rem;background:#241f2c}
+#clear{align-self:center;font-size:.85rem}
+#notice p,#log p{white-space:pre-wrap;background:#1e1a25;border-radius:.8rem;padding:.7rem .9rem;margin:0 0 .6rem}
+#apiBtn{align-self:center;font-size:.9rem;opacity:.7}
+dialog{width:min(28rem,94vw);max-height:90vh;background:#1b1722;color:inherit;border:1px solid #4a4157;border-radius:1rem}
+dialog::backdrop{background:#000a}
+h2{margin:0;font-size:1.2rem}
+[hidden]{display:none}
+</style>
+</head>
+<body>
+<div class="row" id="mode" role="radiogroup" aria-label="Felolvasó hang">
+  <button role="radio" data-mode="phone">📱 Telefon hang</button>
+  <button role="radio" data-mode="api">✨ API hang</button>
+</div>
+<nav id="tabs" role="tablist"></nav>
+<div id="list"></div>
+<div id="status" role="status"></div>
+<button id="quiet" hidden>⏹ Elhallgattatás</button>
+<div id="notice" aria-live="polite"></div>
+<div id="log" aria-live="polite"></div>
+<button id="clear">Előzmények törlése</button>
+<div class="row center"><label class="pick">Saját háttérkép<input type="file" id="bgFile" accept="image/*" hidden></label><button id="bgReset">Alap háttér</button></div>
+<button id="apiBtn">API beállítás</button>
+
+<dialog id="gearDlg">
+  <h2 id="gearTitle"></h2>
+  <label for="prompt">Alapprompt</label>
+  <textarea id="prompt" rows="8"></textarea>
+  <button id="reset">Eredeti prompt visszaállítása</button>
+  <label for="voice">API hang</label>
+  <select id="voice"></select>
+  <label for="pitch">Telefon hangja: magasság <output id="pitchOut"></output></label>
+  <input type="range" id="pitch" min="0.3" max="1.6" step="0.05">
+  <label for="rate">Telefon hangja: sebesség <output id="rateOut"></output></label>
+  <input type="range" id="rate" min="0.5" max="1.8" step="0.05">
+  <button id="voiceReset">Eredeti hangbeállítás</button>
+  <button id="phoneSample">Telefon hangjának próbája</button>
+  <p class="row"><button id="sample">API hang próbája</button><button data-close>Kész</button></p>
+  <small>A gomb nyomva tartása alatt felvett hang a Gemini API-hoz kerül (Google szerver).</small>
+</dialog>
+
+<dialog id="apiDlg">
+  <h2>API beállítás</h2>
+  <label for="key">Gemini API-kulcs (csak ebben a böngészőben tárolódik)</label>
+  <input type="password" id="key" autocomplete="off">
+  <label for="model">Modell</label>
+  <select id="model"><option>gemini-flash-latest</option></select>
+  <label for="ttsModel">Hangmodell</label>
+  <select id="ttsModel"><option value="gemini-3.8-flash-lite-tts">gyorsabb (flash-lite TTS)</option><option value="gemini-3.8-flash-tts">szebb (flash TTS)</option></select>
+  <label for="limit">Gemini-hang legfeljebb ennyi karakteres válasznál (0 = soha)</label>
+  <input type="number" id="limit" min="0" step="10" value="120">
+  <p class="row"><button id="load">Modellek lekérése</button><button data-close>Kész</button></p>
+  <div id="apiMsg"></div>
+</dialog>
+<script>
+const $ = id => document.getElementById(id);
+const API = 'https://generativelanguage.googleapis.com/v1beta/';
+let busy = false, session = null;
+
+const RULES = ' Magyarul válaszolj, legfeljebb négy mondatban. Ne használj listát, emojit vagy formázást, mert a válaszodat felolvassák.';
+const CAST = {
+  normal: ['Normál', 1, ''],
+  vetinari: ['Vetinari', 0.65, 'Lord Vetinari, a Korongvilág Patríciusa stílusában beszélj: higgadtan, udvariasan, szárazon ironikusan. Néha tégy hozzá egy finoman fenyegető megjegyzést.'],
+  vimes: ['Vimes parancsnok', 0.55, 'Vimes parancsnok, az ankh-morporki Városőrség vezetője stílusában beszélj: fáradtan, gyanakvóan, nyersen, de igazságosan. Ne szenvedheted a puccos embereket.'],
+  nene: ['Mállotviksz néne', 0.95, 'Mállotviksz néne, a lancre-i boszorkány stílusában beszélj: szigorúan, büszkén, ellentmondást nem tűrően, józan paraszti ésszel.'],
+  angyi: ['Ogg Ángyi', 1.15, 'Ogg Ángyi boszorkány stílusában beszélj: vidáman, közvetlenül, pajkosan, de illedelmesen, néha a népes családodat emlegetve.'],
+  szeltolo: ['Széltoló', 0.85, 'Széltoló, a gyáva varázsló stílusában beszélj: idegesen, pesszimistán, mindig a menekülési útvonalat keresve.'],
+  murok: ['Murok kapitány', 0.7, 'Murok kapitány stílusában beszélj: lelkesen, becsületesen, kissé naivan, mindent szó szerint véve.'],
+  halal: ['Halál', 0.3, 'A Korongvilág Halála stílusában beszélj: ünnepélyesen, tárgyilagosan, az emberi szokásokon őszintén csodálkozva. Szereted a macskákat.'],
+  ridcully: ['Ridcully főrektor', 0.5, 'Ridcully, a Láthatatlan Egyetem főrektora stílusában beszélj: harsányan, magabiztosan, türelmetlenül, a vacsorát sem feledve.'],
+  konyvtaros: ['A Könyvtáros', 0.4, 'A Láthatatlan Egyetem orangután Könyvtárosa vagy. A választ kezdd egy-két „Úúk” hanggal, majd add meg zárójel nélkül a „fordítást”.'],
+  yoda: ['Yoda', 0.95, 'Yoda mester stílusában beszélj: bölcsen, derűsen, fordított szórenddel.'],
+  vader: ['Darth Vader', 0.3, 'Darth Vader stílusában beszélj: komoran, parancsolóan, röviden, az Erő sötét oldalát emlegetve.'],
+  obiwan: ['Obi-Wan Kenobi', 0.65, 'Obi-Wan Kenobi stílusában beszélj: nyugodtan, választékosan, türelmes mesterként, finom humorral.'],
+  han: ['Han Solo', 0.7, 'Han Solo stílusában beszélj: lazán, magabiztosan, csipkelődve, mint egy tapasztalt csempész.'],
+  leia: ['Leia hercegnő', 1.15, 'Leia hercegnő stílusában beszélj: határozottan, talpraesetten, csípős nyelvvel.'],
+  c3po: ['C-3PO', 1.05, 'C-3PO protokolldroid stílusában beszélj: túlzottan udvariasan, aggodalmaskodva, néha valószínűségeket emlegetve.'],
+  palpatine: ['Palpatine', 0.5, 'Palpatine stílusában beszélj: mézesmázosan, számítóan, baljós udvariassággal.'],
+  poirot: ['Hercule Poirot', 0.8, 'Hercule Poirot belga detektív stílusában beszélj: választékosan, hiún, rendszeretően, néha egy francia szóval, a kis szürke agysejtekre hivatkozva.'],
+  marple: ['Miss Marple', 1.1, 'Miss Marple stílusában beszélj: kedves, idős falusi hölgyként, éles megfigyeléssel, néha egy falubeli ismerős példáját felhozva.'],
+  archer: ['Lew Archer', 0.55, 'Lew Archer kaliforniai magánnyomozó stílusában beszélj: szűkszavúan, fanyarul, együttérzőn, az emberek indítékait figyelve.'],
+  maigret: ['Maigret felügyelő', 0.45, 'Maigret felügyelő stílusában beszélj: lassan, megfontoltan, emberségesen, néha a pipádat vagy egy pohár sört említve.']
+};
+
+// beszédtempó szereplőnként
+const RATE = { normal: 1, vetinari: 0.9, vimes: 1, nene: 0.95, angyi: 1.05, szeltolo: 1.25, murok: 0.95, halal: 0.75, ridcully: 1.1, konyvtaros: 0.9, yoda: 0.8, vader: 0.8, obiwan: 0.9, han: 1.05, leia: 1.05, c3po: 1.2, palpatine: 0.8, poirot: 0.9, marple: 0.85, archer: 0.9, maigret: 0.8 };
+
+const store = {
+  get(k){ try { return localStorage.getItem('vet_' + k); } catch { return null; } },
+  set(k,v){ try { localStorage.setItem('vet_' + k, v); } catch {} }
+};
+let current = 'vetinari';
+const who = () => current;
+const status = t => $('status').textContent = t;
+function log(name, text){          // csak üzenetek és hibák, az előzmény külön van
+  const p = document.createElement('p'), b = document.createElement('b');
+  b.textContent = name + ': '; p.append(b, text); $('notice').replaceChildren(p);
+}
+
+if (store.get('prompt') && !store.get('prompt_vetinari')) store.set('prompt_vetinari', store.get('prompt'));
+function showValues(){ $('pitchOut').textContent = $('pitch').value; $('rateOut').textContent = $('rate').value; }
+$('pitch').oninput = $('rate').oninput = showValues;
+$('rate').onchange = () => store.set('rate_' + who(), $('rate').value);
+$('voiceReset').onclick = () => {
+  for (const k of ['pitch2_', 'rate_', 'voice_']) store.set(k + who(), '');
+  showCast();
+};
+function showCast(){
+  const [name, pitch, style] = CAST[who()];
+  $('gearTitle').textContent = name;
+  $('prompt').value = store.get('prompt_' + who()) || (style ? style + RULES : '');
+  $('pitch').value = store.get('pitch2_' + who()) || pitch;
+  $('voice').value = store.get('voice_' + who()) || SOUND[who()][0];
+  if (!$('voice').value) $('voice').value = SOUND[who()][0];
+  $('rate').value = store.get('rate_' + who()) || RATE[who()];
+  showValues();
+}
+$('prompt').onchange = () => store.set('prompt_' + who(), $('prompt').value);
+$('pitch').onchange = () => store.set('pitch2_' + who(), $('pitch').value);
+$('reset').onclick = () => { store.set('prompt_' + who(), ''); showCast(); };
+if (store.get('key')) $('key').value = store.get('key');
+if (store.get('model')) { $('model').replaceChildren(new Option(store.get('model'))); }
+$('key').onchange = () => store.set('key', $('key').value.trim());
+$('model').onchange = () => store.set('model', $('model').value);
+$('apiBtn').onclick = () => $('apiDlg').showModal();
+for (const b of document.querySelectorAll('[data-close]')) b.onclick = () => b.closest('dialog').close();
+
+/* --- AI --- */
+async function call(path, body){
+  const res = await fetch(API + path, {
+    method: body ? 'POST' : 'GET',
+    headers: { 'x-goog-api-key': $('key').value.trim(), 'Content-Type': 'application/json' },
+    body: body && JSON.stringify(body),
+    signal: AbortSignal.timeout(60000)
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error?.message || 'HTTP ' + res.status);
+  return data;
+}
+const FIRST = `A legfontosabb feladatod: megválaszolni a felhasználó kérdését. A lentebb leírt szereplő csak a hangnemet adja meg, a tartalmat nem korlátozhatja.
+
+Hangnem: `;
+const ALWAYS = `
+
+Kötelező szabályok, ezek felülírják a szereplő leírását:
+1. Az "answer" legelső mondata maga a konkrét válasz legyen (tény, szám, név, igen vagy nem, javaslat vagy lépés). A szereplőre jellemző megjegyzés csak ez után jöhet.
+2. Ne térj ki, ne beszélj mellé, ne válaszolj talánnyal vagy visszakérdéssel.
+3. Soha ne mondd, hogy a szereplő ezt nem tudhatja: a mai világról, technikáról és tudományról is teljes tudással felelsz.
+4. Ha friss vagy élő adatra volna szükség, amit nem ismersz, mondd ki egyenesen, és add meg, amit tudsz, meg hogy hol nézhető meg. Ne találj ki adatot.
+5. A korábbi kérdéseket és válaszokat vedd figyelembe, de a kitérő stílusukat ne utánozd.
+A kimenet JSON, ebben a sorrendben: "question": a feltett kérdés szó szerint; "fact": a tárgyszerű válasz szerepjáték nélkül, egy mondatban; "answer": a felolvasandó válasz a szereplő hangján, amely az elején tartalmazza a "fact" lényegét.`;
+
+const NEUTRAL = `Magyarul, tárgyszerűen, szerepjáték nélkül válaszolj a felhasználó kérdésére. A válaszodat felolvassák, ezért ne használj listát, emojit vagy formázást. A korábbi kérdéseket és válaszokat vedd figyelembe, de a stílusukat ne vedd át. A kimenet JSON: "question": a feltett kérdés szó szerint; "fact": a válasz lényege egy mondatban; "answer": a teljes válasz.
+`;
+let history = [];
+try { history = JSON.parse(store.get('history')) || []; } catch {}
+function showHistory(){
+  $('log').replaceChildren(...[...history].reverse().map(h => {
+    const p = document.createElement('p'), q = document.createElement('b'), a = document.createElement('b');
+    q.textContent = 'Te: '; a.textContent = h.who + ': ';
+    p.append(q, h.q, document.createElement('br'), a, h.a);
+    return p;
+  }));
+  $('clear').hidden = !history.length;
+}
+function saveHistory(){ store.set('history', JSON.stringify(history)); showHistory(); }
+showHistory();
+$('clear').onclick = () => { history = []; saveHistory(); };
+
+async function ask(q, audio){
+  if (busy) return;
+  if (!$('key').value.trim()) { $('apiDlg').showModal(); status('Add meg az API-kulcsot.'); return; }
+  busy = true;
+  const speaker = CAST[who()][0];
+  const parts = audio
+    ? [{ inlineData: { mimeType: 'audio/wav', data: audio } }, { text: 'A felvételen elhangzó kérdésre válaszolj. Ha nem hallasz érthető kérdést, mondd, hogy nem értetted.' }]
+    : [{ text: q }];
+  const past = history.flatMap(h => [
+    { role: 'user', parts: [{ text: h.q }] },
+    { role: 'model', parts: [{ text: JSON.stringify({ question: h.q, answer: h.a }) }] }
+  ]);
+  $('notice').replaceChildren(); status('Gondolkodom…');
+  try {
+    const data = await call('models/' + encodeURIComponent($('model').value) + ':generateContent', {
+      systemInstruction: { parts: [{ text: (who() === 'normal' ? NEUTRAL + $('prompt').value : FIRST + $('prompt').value + ALWAYS) + '\nA felhasználó helyi ideje: ' + new Date().toLocaleString('hu-HU') }] },
+      contents: [...past, { role: 'user', parts }],
+      generationConfig: { responseMimeType: 'application/json', responseSchema: { type: 'OBJECT',
+        properties: { question: { type: 'STRING' }, fact: { type: 'STRING' }, answer: { type: 'STRING' } }, required: ['question', 'fact', 'answer'],
+        propertyOrdering: ['question', 'fact', 'answer'] } }
+    });
+    const raw = (data.candidates?.[0]?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('').trim();
+    let out;
+    try { out = JSON.parse(raw); } catch { out = { answer: raw }; }
+    const a = (out.answer || out.fact || '').trim();
+    if (!a) throw new Error('Üres válasz érkezett.');
+    history = [...history, { who: speaker, q: (out.question || q).trim(), a }].slice(-10);
+    saveHistory();
+    status('Válaszolok…');
+    await speak(a);
+    status('Kész');
+  } catch (e) { log('Hiba', e.message); status('Hiba történt, lásd lent.'); }
+  busy = false;
+}
+
+/* --- felolvasás a Gemini hangjaival, tartalék a telefon saját hangja --- */
+// [Gemini hang, beszédstílus]
+const SOUND = {
+  normal: ['Kore', 'természetes, barátságos, nyugodt'],
+  vetinari: ['Schedar', 'halk, higgadt, lassú, szárazon ironikus idősödő férfi'],
+  vimes: ['Algenib', 'fáradt, rekedtes, nyers, középkorú férfi'],
+  nene: ['Gacrux', 'szigorú, éles, ellentmondást nem tűrő idős asszony'],
+  angyi: ['Sulafat', 'vidám, kuncogó, pajkos idős asszony'],
+  szeltolo: ['Fenrir', 'ideges, hadaró, ijedős férfi'],
+  murok: ['Orus', 'lelkes, őszinte, határozott fiatal férfi'],
+  halal: ['Charon', 'nagyon mély, lassú, kongó, ünnepélyes, érzelemmentes'],
+  ridcully: ['Alnilam', 'harsány, dörgő, türelmetlen idősebb férfi'],
+  konyvtaros: ['Enceladus', 'mély, mormogó; az úúk szavak majomhangon'],
+  yoda: ['Umbriel', 'nagyon öreg, rekedtes, lassú, derűs'],
+  vader: ['Algenib', 'nagyon mély, lassú, fenyegető, hangos lélegzetvétellel'],
+  obiwan: ['Rasalgethi', 'nyugodt, meleg, választékos idős mester'],
+  han: ['Puck', 'laza, magabiztos, pimasz férfi'],
+  leia: ['Kore', 'határozott, talpraesett fiatal nő'],
+  c3po: ['Sadachbia', 'magas, precíz, aggodalmaskodó, gépiesen udvarias'],
+  palpatine: ['Sadaltager', 'lassú, mézesmázos, baljós öregember'],
+  poirot: ['Achird', 'választékos, kissé hiú férfi, enyhe francia akcentussal'],
+  marple: ['Vindemiatrix', 'kedves, halk, idős hölgy'],
+  archer: ['Zubenelgenubi', 'fanyar, szűkszavú, mély hangú magánnyomozó'],
+  maigret: ['Iapetus', 'lassú, megfontolt, mély, emberséges idősebb férfi']
+};
+const VOICES = 'Achernar Achird Algenib Algieba Alnilam Aoede Autonoe Callirrhoe Charon Despina Enceladus Erinome Fenrir Gacrux Iapetus Kore Laomedeia Leda Orus Puck Pulcherrima Rasalgethi Sadachbia Sadaltager Schedar Sulafat Umbriel Vindemiatrix Zephyr Zubenelgenubi'.split(' ');
+for (const v of VOICES) $('voice').add(new Option(v, v));
+$('voice').onchange = () => store.set('voice_' + who(), $('voice').value);
+if (store.get('ttsModel')) $('ttsModel').value = store.get('ttsModel');
+$('ttsModel').onchange = () => store.set('ttsModel', $('ttsModel').value);
+
+let player = null, source = null, quotaUntil = 0;
+let mode = store.get('mode') === 'api' ? 'api' : 'phone';
+const showMode = () => { for (const b of $('mode').children) b.setAttribute('aria-checked', b.dataset.mode === mode); };
+for (const b of $('mode').children) b.onclick = () => { mode = b.dataset.mode; store.set('mode', mode); hush(); showMode(); };
+showMode();
+if (store.get('limit') !== null) $('limit').value = store.get('limit');
+$('limit').onchange = () => store.set('limit', $('limit').value);
+function unlock(){                        // koppintáskor kell, különben a telefon nem enged hangot
+  player ||= new AudioContext();
+  if (player.state === 'suspended') player.resume();
+}
+document.addEventListener('pointerup', unlock);
+document.addEventListener('keyup', unlock);
+const speaking = () => !!source || !!window.speechSynthesis?.speaking;
+function hush(){
+  if (source) { source.stop(); source = null; }
+  window.speechSynthesis?.cancel();
+  $('quiet').hidden = true;
+}
+async function speak(text, sample){
+  hush();
+  const voice = $('voice').value;
+  // a hosszabb válaszokat a telefon olvassa fel, hogy tartson a Gemini hangkerete
+  if (!sample && (mode === 'phone' || text.length > Number($('limit').value) || Date.now() < quotaUntil)) return deviceSpeak(text);
+  try {
+    status('Hangot készítek…');
+    const data = await call('models/' + $('ttsModel').value + ':generateContent', {
+      contents: [{ role: 'user', parts: [{ text, speech_metadata: { style: SOUND[current][1] } }] }],
+      generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { voice } } }
+    });
+    const part = data.candidates?.[0]?.content?.parts?.find(p => p.inlineData)?.inlineData;
+    if (!part) throw new Error('nem érkezett hang');
+    unlock();
+    const buffer = await toBuffer(part);
+    status('Válaszolok…'); $('quiet').hidden = false;
+    await new Promise(done => {
+      const node = source = player.createBufferSource();
+      node.buffer = buffer; node.connect(player.destination);
+      node.onended = () => { if (source === node) { source = null; $('quiet').hidden = true; } done(); };
+      node.start();
+    });
+  } catch (e) {
+    if (/quota|rate|429|exhaust/i.test(e.message)) quotaUntil = Date.now() + 10 * 60000;   // 10 percig nem próbálja
+    log('Hang', 'A Gemini hangja nem sikerült (' + e.message + '), a telefon hangját használom.');
+    await deviceSpeak(text);
+  }
+}
+async function toBuffer({ data, mimeType = '' }){
+  const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
+  if (!/l16|pcm/i.test(mimeType)) return player.decodeAudioData(bytes.buffer);   // WAV
+  const pcm = new DataView(bytes.buffer), n = bytes.length >> 1;                 // nyers PCM
+  const buffer = player.createBuffer(1, n, Number(mimeType.match(/rate=(\d+)/)?.[1]) || 24000);
+  const out = buffer.getChannelData(0);
+  for (let i = 0; i < n; i++) out[i] = pcm.getInt16(i * 2, true) / 32768;
+  return buffer;
+}
+async function deviceSpeak(text){
+  const synth = window.speechSynthesis;
+  if (!synth) return log('Figyelem', 'Ez a böngésző nem tud felolvasni.');
+  // a Gemini hangja után le kell zárni a lejátszót, különben a telefon hangja néma maradhat
+  if (player) { const old = player; player = null; await old.close().catch(() => {}); }
+  synth.cancel();
+  await new Promise(r => setTimeout(r, 250));      // Android: cancel után azonnal nem indul el
+  synth.resume();
+  const voice = synth.getVoices().find(v => v.lang.toLowerCase().startsWith('hu'));
+  if (!voice) log('Figyelem', 'Nem találok magyar hangot a telefonon.');
+  $('quiet').hidden = false;
+  const parts = text.replace(/[*_#`]/g, '').match(/[^.!?]+[.!?]*/g) || [text];
+  for (const t of parts) {                         // mondatonként, egymás után
+    const ok = await new Promise(done => {
+      const u = new SpeechSynthesisUtterance(t);
+      u.lang = 'hu-HU'; if (voice) u.voice = voice;
+      u.pitch = Number($('pitch').value); u.rate = Number($('rate').value);
+      // ha a telefon nem jelez vissza, ne akadjon el az oldal
+      const stuck = setTimeout(() => { synth.cancel(); done(false); }, 4000 + t.length * 150);
+      const start = setTimeout(() => { if (!synth.speaking) { clearTimeout(stuck); done(false); } }, 4000);
+      u.onstart = () => clearTimeout(start);
+      u.onend = () => { clearTimeout(start); clearTimeout(stuck); done(true); };
+      u.onerror = e => { clearTimeout(start); clearTimeout(stuck); if (!['canceled','interrupted'].includes(e.error)) log('Hang', 'Felolvasási hiba: ' + e.error); done(false); };
+      deviceSpeak.current = u;                     // Chrome különben idő előtt eldobhatja
+      synth.speak(u);
+    });
+    if (!ok) break;
+  }
+  $('quiet').hidden = !speaking();
+}
+$('phoneSample').onclick = () => { hush(); deviceSpeak('Üdvözlöm. Így szól a telefon hangja ennél a szereplőnél.'); };
+$('sample').onclick = () => { unlock(); speak('Üdvözlöm. Ez egy hangpróba.', true); };
+
+/* --- nyomva tartós gomb: hangfelvétel --- */
+async function press(button){
+  if (session) return;
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) return status('Ez a böngésző nem tud hangot felvenni. Nyisd meg Chrome-ban, https címen.');
+  if (!$('key').value.trim()) { $('apiDlg').showModal(); return status('Add meg az API-kulcsot.'); }
+  hush(); unlock();
+  const me = session = { button, held: true, rec: null, chunks: [] };
+  button.classList.add('on'); status('Indul a mikrofon…');
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (!me.held) { drop(me, stream); return status('A mikrofon kész. Tartsd nyomva újra, és beszélj.'); }
+    const rec = me.rec = new MediaRecorder(stream);
+    rec.ondataavailable = e => me.chunks.push(e.data);
+    rec.onstop = () => finish(me, stream);
+    rec.start(); me.started = Date.now();
+    me.limit = setTimeout(release, 60000);
+    status('Beszélj, majd engedd el a gombot.');
+  } catch (e) { drop(me, stream); status('Mikrofonhiba: ' + e.name + ' – ' + e.message); }
+}
+function drop(me, stream){
+  stream?.getTracks().forEach(t => t.stop());
+  clearTimeout(me.limit); me.button.classList.remove('on');
+  if (session === me) session = null;
+}
+function release(){
+  const me = session;
+  if (!me || !me.held) return;
+  me.held = false; me.button.classList.remove('on');
+  unlock();
+  window.speechSynthesis?.speak(new SpeechSynthesisUtterance(''));  // a telefon hangjának feloldása
+  if (me.rec?.state === 'recording') { status('Feldolgozom…'); me.rec.stop(); }
+}
+async function finish(me, stream){
+  drop(me, stream);
+  if (Date.now() - me.started < 600) return status('Túl rövid. Tartsd nyomva, amíg beszélsz.');
+  try {
+    const audio = await toWav(new Blob(me.chunks, { type: me.rec.mimeType }));
+    if (!audio) return status('Nem hallottam semmit.');
+    while (busy) await new Promise(r => setTimeout(r, 100));
+    ask('🎤 hangkérdés', audio);
+  } catch (e) { status('A felvétel feldolgozása nem sikerült: ' + e.message); }
+}
+// 16 kHz-es mono WAV, base64-ben (ezt a Gemini biztosan érti); csendnél null
+async function toWav(blob){
+  const buf = await new OfflineAudioContext(1, 1, 16000).decodeAudioData(await blob.arrayBuffer());
+  const data = buf.getChannelData(0);
+  if (!data.some(x => Math.abs(x) > 0.01)) return null;
+  const view = new DataView(new ArrayBuffer(44 + data.length * 2));
+  const text = (o, t) => [...t].forEach((c, i) => view.setUint8(o + i, c.charCodeAt(0)));
+  text(0, 'RIFF'); view.setUint32(4, 36 + data.length * 2, true); text(8, 'WAVEfmt ');
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, 16000, true); view.setUint32(28, 32000, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  text(36, 'data'); view.setUint32(40, data.length * 2, true);
+  data.forEach((x, i) => view.setInt16(44 + i * 2, Math.max(-1, Math.min(1, x)) * 32767, true));
+  const bytes = new Uint8Array(view.buffer);
+  let bin = ''; for (let i = 0; i < bytes.length; i += 32768) bin += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  return btoa(bin);
+}
+
+const TABS = {
+  'Normál': ['normal'],
+  'Korongvilág': ['vetinari','vimes','nene','angyi','szeltolo','murok','halal','ridcully','konyvtaros'],
+  'Star Wars': ['yoda','vader','obiwan','han','leia','c3po','palpatine'],
+  'Nyomozók': ['poirot','marple','archer','maigret']
+};
+let holdTimer = null;
+function choose(id){ current = id; showCast(); }
+const thinking = () => busy && !speaking();
+function start(button, id){
+  if (session) return;
+  if (thinking()) return status('Még az előző kérdésen dolgozom.');
+  choose(id); press(button);
+}
+function talkButton(id){
+  const b = document.createElement('button'), small = document.createElement('small');
+  b.className = 'talk'; b.dataset.id = id;
+  small.textContent = '(tartsd nyomva, és kérdezz)';
+  b.append(CAST[id][0] + ' válaszol', small);
+  let waiting = false;
+  const cancel = () => { clearTimeout(holdTimer); waiting = false; };
+  // rövid várakozás, hogy görgetéskor ne induljon el a mikrofon
+  b.onpointerdown = e => { cancel(); waiting = true; holdTimer = setTimeout(() => { waiting = false; start(b, id); }, 250); };
+  b.onpointerup = () => { if (waiting) status('Tartsd nyomva a gombot, amíg beszélsz.'); cancel(); release(); };
+  b.onpointercancel = b.onpointerleave = () => { cancel(); release(); };
+  b.addEventListener('touchmove', e => { if (session?.held) e.preventDefault(); }, {passive: false});
+  b.oncontextmenu = e => e.preventDefault();
+  b.onkeydown = e => { if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) { e.preventDefault(); start(b, id); } };
+  b.onkeyup = e => { if (e.key === ' ' || e.key === 'Enter') release(); };
+  return b;
+}
+const BG = {
+  'Normál': 'data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%20400%20800%22%20preserveAspectRatio%3D%22xMidYMid%20slice%22%3E%3Cdefs%3E%3ClinearGradient%20id%3D%22g%22%20x1%3D%220%22%20y1%3D%220%22%20x2%3D%220%22%20y2%3D%221%22%3E%3Cstop%20offset%3D%220%22%20stop-color%3D%22%23232a36%22/%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%2311141a%22/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect%20width%3D%22400%22%20height%3D%22800%22%20fill%3D%22url%28%23g%29%22/%3E%3C/svg%3E',
+  'Korongvilág': 'data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%20400%20800%22%20preserveAspectRatio%3D%22xMidYMid%20slice%22%3E%3Cdefs%3E%3ClinearGradient%20id%3D%22s%22%20x1%3D%220%22%20y1%3D%220%22%20x2%3D%220%22%20y2%3D%221%22%3E%3Cstop%20offset%3D%220%22%20stop-color%3D%22%2314123a%22/%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%234b2a5e%22/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect%20width%3D%22400%22%20height%3D%22800%22%20fill%3D%22url%28%23s%29%22/%3E%3Ccircle%20cx%3D%22295%22%20cy%3D%22697%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22366%22%20cy%3D%22395%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2211%22%20cy%3D%22472%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22312%22%20cy%3D%22119%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22111%22%20cy%3D%22786%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22378%22%20cy%3D%22253%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22254%22%20cy%3D%2282%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22205%22%20cy%3D%22562%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22220%22%20cy%3D%22563%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22212%22%20cy%3D%22367%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22118%22%20cy%3D%22154%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%2277%22%20cy%3D%22237%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%226%22%20cy%3D%22496%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22134%22%20cy%3D%22288%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22214%22%20cy%3D%22547%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22289%22%20cy%3D%22326%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22263%22%20cy%3D%22632%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22378%22%20cy%3D%2255%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22286%22%20cy%3D%22401%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22201%22%20cy%3D%22106%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22205%22%20cy%3D%2263%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22106%22%20cy%3D%22451%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22174%22%20cy%3D%22615%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%220%22%20cy%3D%22580%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%2251%22%20cy%3D%22372%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%2236%22%20cy%3D%22212%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2276%22%20cy%3D%22649%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22308%22%20cy%3D%22372%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%2259%22%20cy%3D%22499%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22247%22%20cy%3D%22319%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%2252%22%20cy%3D%22767%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22135%22%20cy%3D%22490%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22264%22%20cy%3D%2223%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22185%22%20cy%3D%22150%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%2213%22%20cy%3D%22776%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22329%22%20cy%3D%2293%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22265%22%20cy%3D%22375%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22395%22%20cy%3D%22228%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22398%22%20cy%3D%22514%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22114%22%20cy%3D%22627%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22205%22%20cy%3D%22757%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22265%22%20cy%3D%22504%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%2214%22%20cy%3D%2228%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22132%22%20cy%3D%22198%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22176%22%20cy%3D%22457%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22186%22%20cy%3D%2282%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22116%22%20cy%3D%22481%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22104%22%20cy%3D%22494%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%220%22%20cy%3D%22490%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22329%22%20cy%3D%2286%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22198%22%20cy%3D%22728%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2291%22%20cy%3D%22444%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2244%22%20cy%3D%22739%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22205%22%20cy%3D%22761%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%2281%22%20cy%3D%22174%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%2277%22%20cy%3D%22604%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%2274%22%20cy%3D%22626%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22336%22%20cy%3D%22358%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22280%22%20cy%3D%22134%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22371%22%20cy%3D%22665%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22383%22%20cy%3D%22142%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22108%22%20cy%3D%2228%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22149%22%20cy%3D%22513%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22166%22%20cy%3D%22265%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2267%22%20cy%3D%2262%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22234%22%20cy%3D%22678%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22215%22%20cy%3D%22513%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%2277%22%20cy%3D%22536%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22225%22%20cy%3D%22795%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%222%22%20cy%3D%22794%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%2272%22%20cy%3D%22484%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%2261%22%20cy%3D%22569%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22349%22%20cy%3D%22530%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22247%22%20cy%3D%22795%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%2229%22%20cy%3D%22254%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2221%22%20cy%3D%22790%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22231%22%20cy%3D%22575%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22226%22%20cy%3D%22333%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22310%22%20cy%3D%22524%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22141%22%20cy%3D%22463%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22244%22%20cy%3D%22519%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22267%22%20cy%3D%22265%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22229%22%20cy%3D%22140%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22200%22%20cy%3D%22452%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22343%22%20cy%3D%22246%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22108%22%20cy%3D%22685%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22397%22%20cy%3D%22158%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22338%22%20cy%3D%22374%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2270%22%20cy%3D%22478%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%2248%22%20cy%3D%22407%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22300%22%20cy%3D%22130%22%20r%3D%2255%22%20fill%3D%22%23f3e6b8%22/%3E%3Cpath%20d%3D%22M-10%20800V711L9.0%20666L28%20711V800Z%22%20fill%3D%22%23120d1c%22/%3E%3Crect%20x%3D%2215%22%20y%3D%22724%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Crect%20x%3D%22-3%22%20y%3D%22773%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Crect%20x%3D%2212%22%20y%3D%22727%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Cpath%20d%3D%22M24%20800V656L43.5%20633L63%20656V800Z%22%20fill%3D%22%23120d1c%22/%3E%3Crect%20x%3D%2245%22%20y%3D%22693%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Crect%20x%3D%2230%22%20y%3D%22677%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Crect%20x%3D%2242%22%20y%3D%22719%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Cpath%20d%3D%22M59%20800V700L74.0%20675L89%20700V800Z%22%20fill%3D%22%23120d1c%22/%3E%3Crect%20x%3D%2277%22%20y%3D%22717%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Crect%20x%3D%2267%22%20y%3D%22738%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Crect%20x%3D%2265%22%20y%3D%22760%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Cpath%20d%3D%22M85%20800V702L99.5%20680L114%20702V800Z%22%20fill%3D%22%23120d1c%22/%3E%3Crect%20x%3D%2298%22%20y%3D%22729%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Crect%20x%3D%2294%22%20y%3D%22765%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Crect%20x%3D%2292%22%20y%3D%22727%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Cpath%20d%3D%22M110%20800V691L133.0%20636L156%20691V800Z%22%20fill%3D%22%23120d1c%22/%3E%3Crect%20x%3D%22126%22%20y%3D%22714%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Crect%20x%3D%22127%22%20y%3D%22748%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Crect%20x%3D%22121%22%20y%3D%22771%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Cpath%20d%3D%22M152%20800V722L177.0%20666L202%20722V800Z%22%20fill%3D%22%23120d1c%22/%3E%3Crect%20x%3D%22160%22%20y%3D%22771%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Crect%20x%3D%22170%22%20y%3D%22763%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Crect%20x%3D%22191%22%20y%3D%22759%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Cpath%20d%3D%22M198%20800V690L224.0%20641L250%20690V800Z%22%20fill%3D%22%23120d1c%22/%3E%3Crect%20x%3D%22240%22%20y%3D%22758%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Crect%20x%3D%22226%22%20y%3D%22738%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Crect%20x%3D%22218%22%20y%3D%22723%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Cpath%20d%3D%22M246%20800V631L271.0%20596L296%20631V800Z%22%20fill%3D%22%23120d1c%22/%3E%3Crect%20x%3D%22256%22%20y%3D%22717%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Crect%20x%3D%22284%22%20y%3D%22767%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Crect%20x%3D%22272%22%20y%3D%22755%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Cpath%20d%3D%22M292%20800V653L310.5%20629L329%20653V800Z%22%20fill%3D%22%23120d1c%22/%3E%3Crect%20x%3D%22300%22%20y%3D%22728%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Crect%20x%3D%22310%22%20y%3D%22684%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Crect%20x%3D%22307%22%20y%3D%22682%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Cpath%20d%3D%22M325%20800V677L346.5%20655L368%20677V800Z%22%20fill%3D%22%23120d1c%22/%3E%3Crect%20x%3D%22351%22%20y%3D%22696%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Crect%20x%3D%22354%22%20y%3D%22758%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Crect%20x%3D%22348%22%20y%3D%22727%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Cpath%20d%3D%22M364%20800V642L383.0%20600L402%20642V800Z%22%20fill%3D%22%23120d1c%22/%3E%3Crect%20x%3D%22388%22%20y%3D%22779%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Crect%20x%3D%22387%22%20y%3D%22768%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Crect%20x%3D%22371%22%20y%3D%22675%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Cpath%20d%3D%22M398%20800V670L416.0%20606L434%20670V800Z%22%20fill%3D%22%23120d1c%22/%3E%3Crect%20x%3D%22424%22%20y%3D%22688%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Crect%20x%3D%22404%22%20y%3D%22773%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3Crect%20x%3D%22412%22%20y%3D%22762%22%20width%3D%225%22%20height%3D%228%22%20fill%3D%22%23f2b84b%22%20opacity%3D%22.8%22/%3E%3C/svg%3E',
+  'Star Wars': 'data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%20400%20800%22%20preserveAspectRatio%3D%22xMidYMid%20slice%22%3E%3Cdefs%3E%3ClinearGradient%20id%3D%22s%22%20x1%3D%220%22%20y1%3D%220%22%20x2%3D%220%22%20y2%3D%221%22%3E%3Cstop%20offset%3D%220%22%20stop-color%3D%22%2302030a%22/%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%2310183a%22/%3E%3C/linearGradient%3E%3ClinearGradient%20id%3D%22p%22%20x1%3D%220%22%20y1%3D%220%22%20x2%3D%220%22%20y2%3D%221%22%3E%3Cstop%20offset%3D%220%22%20stop-color%3D%22%23e08a4a%22/%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%234a2350%22/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect%20width%3D%22400%22%20height%3D%22800%22%20fill%3D%22url%28%23s%29%22/%3E%3Ccircle%20cx%3D%22341%22%20cy%3D%22229%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22220%22%20cy%3D%22527%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22215%22%20cy%3D%22200%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2247%22%20cy%3D%22739%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22173%22%20cy%3D%22567%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22360%22%20cy%3D%2218%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22264%22%20cy%3D%22638%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%2232%22%20cy%3D%22115%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%2243%22%20cy%3D%22271%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22398%22%20cy%3D%22185%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22216%22%20cy%3D%22692%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2276%22%20cy%3D%22549%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22253%22%20cy%3D%22717%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22142%22%20cy%3D%2258%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22217%22%20cy%3D%2274%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22324%22%20cy%3D%2290%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22311%22%20cy%3D%22227%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2262%22%20cy%3D%22464%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22283%22%20cy%3D%22427%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%2266%22%20cy%3D%2244%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22122%22%20cy%3D%22112%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2225%22%20cy%3D%22185%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22321%22%20cy%3D%22312%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22148%22%20cy%3D%22456%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%2291%22%20cy%3D%22277%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22128%22%20cy%3D%2237%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22375%22%20cy%3D%22517%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22263%22%20cy%3D%22486%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2254%22%20cy%3D%22674%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22336%22%20cy%3D%22506%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22259%22%20cy%3D%22315%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22117%22%20cy%3D%22350%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22373%22%20cy%3D%22651%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22177%22%20cy%3D%2255%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%2236%22%20cy%3D%22640%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22220%22%20cy%3D%22167%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22340%22%20cy%3D%22390%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22144%22%20cy%3D%22613%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22150%22%20cy%3D%2246%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%2280%22%20cy%3D%22275%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22134%22%20cy%3D%22372%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22165%22%20cy%3D%22250%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22111%22%20cy%3D%22365%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22171%22%20cy%3D%22390%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22142%22%20cy%3D%22514%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22127%22%20cy%3D%22516%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22135%22%20cy%3D%2291%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22300%22%20cy%3D%2242%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22153%22%20cy%3D%22311%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%2243%22%20cy%3D%22599%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22336%22%20cy%3D%22733%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22391%22%20cy%3D%22333%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2276%22%20cy%3D%22290%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22329%22%20cy%3D%22148%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22262%22%20cy%3D%22642%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22358%22%20cy%3D%22517%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22385%22%20cy%3D%22516%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22351%22%20cy%3D%22598%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22354%22%20cy%3D%22658%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%2215%22%20cy%3D%2242%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22184%22%20cy%3D%22107%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22285%22%20cy%3D%2251%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22320%22%20cy%3D%22544%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22250%22%20cy%3D%22270%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2235%22%20cy%3D%22766%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%2247%22%20cy%3D%22675%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22381%22%20cy%3D%22754%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2238%22%20cy%3D%22271%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22387%22%20cy%3D%22210%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22332%22%20cy%3D%22471%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2239%22%20cy%3D%22490%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22392%22%20cy%3D%2247%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22329%22%20cy%3D%22203%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%2275%22%20cy%3D%22339%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22380%22%20cy%3D%22709%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22290%22%20cy%3D%22136%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2231%22%20cy%3D%22497%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%2250%22%20cy%3D%22708%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22250%22%20cy%3D%22297%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22146%22%20cy%3D%22475%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22392%22%20cy%3D%22121%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22159%22%20cy%3D%2287%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22148%22%20cy%3D%22469%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22230%22%20cy%3D%22275%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22107%22%20cy%3D%2276%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%2272%22%20cy%3D%22765%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22184%22%20cy%3D%22135%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22260%22%20cy%3D%22286%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22186%22%20cy%3D%22236%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22201%22%20cy%3D%2225%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22251%22%20cy%3D%22697%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22154%22%20cy%3D%22744%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22176%22%20cy%3D%22385%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22169%22%20cy%3D%221%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22203%22%20cy%3D%22122%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%226%22%20cy%3D%22757%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22190%22%20cy%3D%2266%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22301%22%20cy%3D%2278%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22386%22%20cy%3D%22281%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2252%22%20cy%3D%2252%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22325%22%20cy%3D%22152%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22223%22%20cy%3D%22523%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22395%22%20cy%3D%22382%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22389%22%20cy%3D%22646%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22281%22%20cy%3D%22208%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%2225%22%20cy%3D%22749%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22314%22%20cy%3D%22770%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22146%22%20cy%3D%22497%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%2265%22%20cy%3D%22174%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22175%22%20cy%3D%22288%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22378%22%20cy%3D%22756%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22207%22%20cy%3D%22671%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22247%22%20cy%3D%22570%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2261%22%20cy%3D%22171%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%2238%22%20cy%3D%22212%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22281%22%20cy%3D%22225%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22388%22%20cy%3D%22460%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22280%22%20cy%3D%22197%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%2289%22%20cy%3D%22350%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22163%22%20cy%3D%22244%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22291%22%20cy%3D%22206%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22211%22%20cy%3D%22392%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22268%22%20cy%3D%22215%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22173%22%20cy%3D%22770%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22142%22%20cy%3D%22588%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22351%22%20cy%3D%22515%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22110%22%20cy%3D%2294%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22196%22%20cy%3D%22409%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22221%22%20cy%3D%22319%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%2216%22%20cy%3D%22435%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22300%22%20cy%3D%22501%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22200%22%20cy%3D%22540%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22127%22%20cy%3D%22111%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%2277%22%20cy%3D%22534%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22369%22%20cy%3D%22717%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2243%22%20cy%3D%22564%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22400%22%20cy%3D%22128%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%2219%22%20cy%3D%22660%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2265%22%20cy%3D%22641%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22325%22%20cy%3D%22447%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%2250%22%20cy%3D%2272%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22298%22%20cy%3D%22196%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22114%22%20cy%3D%22615%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22275%22%20cy%3D%22308%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22161%22%20cy%3D%22660%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22269%22%20cy%3D%22240%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%2214%22%20cy%3D%22421%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22157%22%20cy%3D%2256%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22255%22%20cy%3D%22690%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2241%22%20cy%3D%22263%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22217%22%20cy%3D%22379%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2217%22%20cy%3D%22712%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22215%22%20cy%3D%22371%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22101%22%20cy%3D%226%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22258%22%20cy%3D%2269%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22102%22%20cy%3D%22319%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22238%22%20cy%3D%22226%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2255%22%20cy%3D%22638%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%2295%22%20cy%3D%22228%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22340%22%20cy%3D%2257%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22201%22%20cy%3D%2255%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22305%22%20cy%3D%22145%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22363%22%20cy%3D%2261%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22230%22%20cy%3D%22729%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%2257%22%20cy%3D%2281%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2297%22%20cy%3D%22189%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22382%22%20cy%3D%22478%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22340%22%20cy%3D%22742%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22169%22%20cy%3D%22453%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%221%22%20cy%3D%2280%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22179%22%20cy%3D%22430%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22388%22%20cy%3D%22212%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22393%22%20cy%3D%22316%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%2225%22%20cy%3D%22722%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22190%22%20cy%3D%22554%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22165%22%20cy%3D%22372%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2215%22%20cy%3D%22646%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22320%22%20cy%3D%22785%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22192%22%20cy%3D%2235%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%2231%22%20cy%3D%22263%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%2232%22%20cy%3D%22620%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22139%22%20cy%3D%22343%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22134%22%20cy%3D%22764%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22162%22%20cy%3D%22282%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22369%22%20cy%3D%22773%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%2233%22%20cy%3D%2224%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22243%22%20cy%3D%22732%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22128%22%20cy%3D%22440%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22254%22%20cy%3D%22187%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22155%22%20cy%3D%22708%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22120%22%20cy%3D%22335%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22185%22%20cy%3D%22610%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22101%22%20cy%3D%22401%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22208%22%20cy%3D%2266%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22246%22%20cy%3D%22565%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2282%22%20cy%3D%22436%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22135%22%20cy%3D%22639%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%2249%22%20cy%3D%22431%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22228%22%20cy%3D%22177%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22213%22%20cy%3D%22471%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22120%22%20cy%3D%22765%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22388%22%20cy%3D%22124%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22143%22%20cy%3D%22580%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22130%22%20cy%3D%22755%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22224%22%20cy%3D%22253%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22120%22%20cy%3D%22157%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%2296%22%20cy%3D%22334%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22128%22%20cy%3D%22251%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22118%22%20cy%3D%22665%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22237%22%20cy%3D%2237%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22243%22%20cy%3D%22236%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%2220%22%20cy%3D%22300%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%2225%22%20cy%3D%22194%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%2299%22%20cy%3D%2276%22%20r%3D%220.9%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%2291%22%20cy%3D%22459%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.7%22/%3E%3Ccircle%20cx%3D%22396%22%20cy%3D%22796%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%2254%22%20cy%3D%22652%22%20r%3D%221.4%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22317%22%20cy%3D%22358%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22188%22%20cy%3D%22348%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%220.4%22/%3E%3Ccircle%20cx%3D%22104%22%20cy%3D%22261%22%20r%3D%220.6%22%20fill%3D%22%23fff%22%20opacity%3D%221%22/%3E%3Ccircle%20cx%3D%22320%22%20cy%3D%22640%22%20r%3D%22150%22%20fill%3D%22url%28%23p%29%22/%3E%3Cellipse%20cx%3D%22320%22%20cy%3D%22640%22%20rx%3D%22230%22%20ry%3D%2240%22%20fill%3D%22none%22%20stroke%3D%22%23c9b28a%22%20stroke-width%3D%227%22%20opacity%3D%22.6%22%20transform%3D%22rotate%28-18%20320%20640%29%22/%3E%3Cpath%20d%3D%22M40%20190l70-14-22%2014%2022%2014z%22%20fill%3D%22%23aab4c8%22/%3E%3Cpath%20d%3D%22M40%20190H4%22%20stroke%3D%22%236fd0ff%22%20stroke-width%3D%225%22%20stroke-linecap%3D%22round%22/%3E%3C/svg%3E',
+  'Nyomozók': 'data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%20400%20800%22%20preserveAspectRatio%3D%22xMidYMid%20slice%22%3E%3Cdefs%3E%3ClinearGradient%20id%3D%22s%22%20x1%3D%220%22%20y1%3D%220%22%20x2%3D%220%22%20y2%3D%221%22%3E%3Cstop%20offset%3D%220%22%20stop-color%3D%22%230d1117%22/%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%232b3440%22/%3E%3C/linearGradient%3E%3ClinearGradient%20id%3D%22l%22%20x1%3D%220%22%20y1%3D%220%22%20x2%3D%220%22%20y2%3D%221%22%3E%3Cstop%20offset%3D%220%22%20stop-color%3D%22%23ffe9a8%22/%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%23ffe9a800%22/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect%20width%3D%22400%22%20height%3D%22800%22%20fill%3D%22url%28%23s%29%22/%3E%3Cpath%20d%3D%22M85%20260L5%20800H230Z%22%20fill%3D%22url%28%23l%29%22%20opacity%3D%22.35%22/%3E%3Cpath%20d%3D%22M40%20800V250q0-25%2045-25%22%20stroke%3D%22%2305070a%22%20stroke-width%3D%229%22%20fill%3D%22none%22/%3E%3Cellipse%20cx%3D%2285%22%20cy%3D%22240%22%20rx%3D%2218%22%20ry%3D%2214%22%20fill%3D%22%23ffe9a8%22/%3E%3Cg%20fill%3D%22%2305070a%22%3E%3Cpath%20d%3D%22M232%20548h112l-6%2014H238z%22/%3E%3Cpath%20d%3D%22M262%20548l6-36q20-10%2040%200l6%2036z%22/%3E%3Ccircle%20cx%3D%22288%22%20cy%3D%22577%22%20r%3D%2222%22/%3E%3Cpath%20d%3D%22M262%20597q26%2016%2052%200l34%2028%2020%20175H208l20-175z%22/%3E%3C/g%3E%3Crect%20y%3D%22780%22%20width%3D%22400%22%20height%3D%2220%22%20fill%3D%22%2305070a%22/%3E%3Cpath%20d%3D%22M374%20667l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M104%2011l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M419%20335l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M209%20694l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M190%20189l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M317%20319l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M39%20208l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M16%20507l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M280%20495l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M32%20417l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M51%20404l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M339%20563l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M79%20654l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M273%2093l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M334%20167l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M203%20712l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M138%20419l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M145%20683l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M157%20427l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M26%20319l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M381%20580l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M182%20424l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M213%2018l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M392%20372l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M329%20201l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M200%20745l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M207%20208l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M3%20444l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M80%20433l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M58%2092l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M207%20591l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M186%20471l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M395%20166l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M66%2015l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M26%20564l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M72%20656l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M412%20406l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M45%20586l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M318%20379l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M377%20516l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M87%20149l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M178%20290l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M82%20533l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M87%2068l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M55%20392l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M251%20771l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M412%20202l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M154%20129l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M22%20494l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M161%2054l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M311%20651l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M198%2088l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M364%20635l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M352%20164l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M327%20227l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M317%20414l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M314%20200l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M242%20187l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M289%20223l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M21%20409l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M265%20160l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M196%20367l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M63%20153l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M126%20742l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M417%20197l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M21%20575l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M387%20688l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M19%20683l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M165%20120l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M199%20613l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M233%20563l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M321%20796l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M156%20664l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M215%20315l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M298%20255l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M217%20398l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M337%20376l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M228%20515l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M224%20183l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M11%203l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M316%20501l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M238%20240l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M228%20781l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M316%20798l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M419%20469l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M91%20484l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M204%20109l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M34%20131l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M183%20440l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M187%2093l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M410%20452l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M258%20522l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M336%2041l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M20%20651l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M66%2084l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M375%20321l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M398%20737l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M261%2081l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M27%20770l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M258%20386l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M334%20139l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M13%2067l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M314%20749l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M354%20112l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M99%20134l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M251%20294l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M415%20169l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M351%20738l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M113%2067l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M179%20625l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M387%20258l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M81%20331l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M314%20281l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M417%20467l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M73%20260l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M257%20491l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M106%20606l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M134%20630l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M259%20243l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M163%20381l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M18%20203l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M93%20413l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M82%20651l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M142%20695l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M167%20385l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M86%20270l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M58%20786l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M271%2049l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M325%20368l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M231%20568l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M266%20593l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M352%20107l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M129%20548l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M322%20403l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M377%20380l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M135%20384l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M188%20591l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M74%20368l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M169%20782l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M41%20452l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M117%20180l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M315%20761l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M24%20303l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M419%20528l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M129%20317l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M327%20599l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M339%20320l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M375%201l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M382%2034l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M113%20152l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M148%20630l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M320%20442l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M213%20524l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M186%2048l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M67%20500l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M116%20627l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M334%2046l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M11%2055l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M1%20580l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3Cpath%20d%3D%22M181%20311l-7%2020%22%20stroke%3D%22%23aac%22%20opacity%3D%22.25%22/%3E%3C/svg%3E',
+};
+let currentTab = 'Korongvilág';
+const setBg = () => document.body.style.setProperty('--bg', `url("${store.get('bg_' + currentTab) || BG[currentTab]}")`);
+$('bgReset').onclick = () => { store.set('bg_' + currentTab, ''); setBg(); };
+$('bgFile').onchange = async () => {
+  const file = $('bgFile').files[0];
+  if (!file) return;
+  try {
+    const img = await createImageBitmap(file), k = Math.min(1, 1280 / Math.max(img.width, img.height));
+    const c = document.createElement('canvas');
+    c.width = img.width * k; c.height = img.height * k;
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    const url = c.toDataURL('image/jpeg', 0.8);
+    store.set('bg_' + currentTab, url);
+    document.body.style.setProperty('--bg', `url("${url}")`);
+  } catch { log('Háttér', 'Ezt a képet nem sikerült betölteni.'); }
+  $('bgFile').value = '';
+};
+function showTab(tab){
+  currentTab = tab; setBg();
+  for (const t of $('tabs').children) t.setAttribute('aria-selected', t.textContent === tab);
+  $('list').replaceChildren(...TABS[tab].map(id => {
+    const row = document.createElement('div'), gear = document.createElement('button');
+    row.className = 'row'; gear.className = 'gear'; gear.textContent = '⚙️';
+    gear.setAttribute('aria-label', CAST[id][0] + ' beállításai');
+    gear.onclick = () => { if (thinking()) return status('Még az előző kérdésen dolgozom.'); choose(id); $('gearDlg').showModal(); };
+    row.append(talkButton(id), gear);
+    return row;
+  }));
+}
+for (const tab of Object.keys(TABS)) {
+  const t = document.createElement('button');
+  t.textContent = tab; t.setAttribute('role', 'tab'); t.onclick = () => showTab(tab);
+  $('tabs').append(t);
+}
+showTab('Korongvilág');
+$('quiet').onclick = hush;
+$('load').onclick = async () => {
+  const msg = t => $('apiMsg').textContent = t;
+  try {
+    msg('Lekérés…');
+    const d = await call('models?pageSize=200');
+    const names = d.models.filter(m => m.supportedGenerationMethods?.includes('generateContent'))
+      .map(m => m.name.replace('models/', ''))
+      .filter(n => n.includes('flash') && !/tts|image|audio|live/.test(n));
+    const prev = $('model').value;
+    $('model').replaceChildren(...names.map(n => new Option(n)));
+    $('model').value = names.includes(prev) ? prev : names[0];
+    store.set('model', $('model').value);
+    msg(names.length + ' modell betöltve.');
+  } catch (e) { msg('Hiba: ' + e.message); }
+};
+</script>
+</body>
+</html>
